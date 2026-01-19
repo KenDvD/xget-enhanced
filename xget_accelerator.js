@@ -633,15 +633,42 @@
 
         debugLog('开始拦截下载链接:', platform.name);
 
+        // [辅助函数] 安全地触发链接下载（无论是原始的还是加速后的），并绕过拦截器
+        const safeDownload = (url, originalTarget, isAccelerated = false) => {
+            const link = document.createElement('a');
+            link.href = url;
+            if (originalTarget.download) link.download = originalTarget.download;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            
+            // 核心修正：添加旁路标记，告诉脚本“这是我发出的请求，不要拦截”
+            link.setAttribute('data-xget-bypass', 'true');
+            
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            
+            if (isAccelerated) {
+                showNotification(`🚀 已启用 ${platform.name} 加速下载`, 'success', 2000);
+                updateStats(true);
+            } else {
+                // 只有在非加速（回退）时才提示警告，避免干扰
+                debugLog('执行回退下载:', url);
+            }
+        };
+
         // 使用节流优化性能
         const handleClick = throttle(async function(e) {
-            // 仅拦截普通左键点击；避免影响 Ctrl/⌘/Shift 打开新标签等行为
+            // 1. [旁路检测] 如果是脚本自己触发的点击（带有 bypass 标记），直接放行，不做任何处理
+            if (e.target.closest('[data-xget-bypass]')) {
+                return;
+            }
+
+            // 常规检查
             if (e.button !== 0) return;
             if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
 
-            // 使用 closest 更高效地查找链接元素
             const target = e.target.closest('a[href]');
-
             if (!target?.href) return;
 
             const href = target.href;
@@ -649,44 +676,42 @@
             // 精确检测是否为下载链接
             if (!isDownloadLink(href, target)) return;
 
-            debugLog('检测到下载链接:', href);
+            debugLog('检测到下载链接，准备拦截:', href);
 
-            // 如果启用了自动检测，先检查服务器可用性
-            if (CONFIG.autoCheck) {
-                const available = await checkServerAvailability();
-                if (!available) {
-                    showNotification('⚠️ 加速服务暂不可用，使用原始链接下载', 'warning');
-                    updateStats(false);
-                    return; // 不拦截，使用原始链接
-                }
-            }
-
-            // 阻止默认行为和事件传播
+            // 2. [立即拦截] 必须在任何 await 之前阻止默认行为，防止 NDM 抢先捕获原链接
             e.preventDefault();
             e.stopPropagation();
             if (CONFIG.strongIntercept) {
                 e.stopImmediatePropagation();
             }
 
+            // 3. [异步处理]
+            // 如果启用了自动检测，先检查服务器可用性
+            if (CONFIG.autoCheck) {
+                debugLog('正在检查服务器可用性...');
+                const available = await checkServerAvailability();
+                if (!available) {
+                    console.warn('[Xget] 服务器检测结果为不可用，回退到原始链接');
+                    showNotification('⚠️ 加速服务不可用，回退到原始链接', 'warning');
+                    updateStats(false);
+                    // 检测失败，回退下载原链接
+                    safeDownload(href, target, false);
+                    return; 
+                }
+            }
+
             const acceleratedUrl = await convertWithRetry(href);
 
             if (acceleratedUrl !== href) {
-                showNotification(`🚀 已启用 ${platform.name} 加速下载`, 'success', 2000);
-                updateStats(true);
-
-                // 创建隐藏链接并触发
-                const link = document.createElement('a');
-                link.href = acceleratedUrl;
-                link.download = target.download || '';
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
+                debugLog('转换成功，触发加速下载:', acceleratedUrl);
+                // 转换成功，下载加速链接
+                safeDownload(acceleratedUrl, target, true);
             } else {
+                console.warn('[Xget] URL 转换未发生变化，回退到原始链接');
                 showNotification('⚠️ URL 转换失败，使用原始链接', 'warning');
                 updateStats(false);
-                window.open(href, '_blank', 'noopener,noreferrer');
+                // 转换失败，回退下载原链接
+                safeDownload(href, target, false);
             }
         }, 300);
 
