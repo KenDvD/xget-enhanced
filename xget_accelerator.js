@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub Xget 下载加速器 - 增强优化版
 // @namespace    http://tampermonkey.net/
-// @version      3.3
+// @version      3.4
 // @description  自动加速 GitHub、GitLab、Gitea 等平台的文件下载,支持多平台和自定义加速域名，增强版功能 | UP：毕加索自画像
 // @author       Xget | Enhanced & Optimized by 毕加索自画像
 // @match        https://github.com/*
@@ -94,17 +94,25 @@
         // 最大重试次数
         maxRetries: GM_getValue('xget_max_retries', 2),
         // 强力拦截模式（会调用 stopImmediatePropagation，和旧版本保持一致）
-        strongIntercept: GM_getValue('xget_strong_intercept', true)
+        strongIntercept: GM_getValue('xget_strong_intercept', true),
+        // 自动故障切换（当前源不可用时尝试其他加速源）
+        failoverEnabled: GM_getValue('xget_failover_enabled', true),
+        // 快速降级时间戳（服务器检测失败后跳过检测直到此时间）
+        degradedUntil: GM_getValue('xget_degraded_until', 0)
     };
+
+    // 各加速源服务器状态缓存 { domain: { available, latency, lastCheck } }
+    let allServerStatus = {};
 
     // 可下载文件扩展名白名单
     const DOWNLOAD_EXTENSIONS = [
         // 压缩包
-        'zip', 'tar', 'gz', 'bz2', '7z', 'rar', 'xz', 'tgz',
+        'zip', 'tar', 'gz', 'bz2', '7z', 'rar', 'xz', 'tgz', 'tar.xz', 'tar.bz2',
         // 安装包
         'exe', 'dmg', 'deb', 'rpm', 'msi', 'pkg', 'apk', 'appimage',
-        // 模型文件
+        // 模型文件 (LLM / 扩散模型)
         'bin', 'safetensors', 'pt', 'pth', 'ckpt', 'h5', 'onnx', 'pb', 'model',
+        'gguf', 'ggml', 'mlmodel', 'tflite', 'engine', 'trt',
         // 其他
         'iso', 'img', 'jar', 'war'
     ];
@@ -260,8 +268,22 @@
     function renderIndicator() {
         const el = CONFIG._indicatorEl;
         if (!el) return;
+        const domain = getAcceleratorDomain();
+        const type = getAcceleratorType();
+        const isAvailable = CONFIG.serverStatus.available;
+        const isDegraded = CONFIG.degradedUntil > Date.now();
+        const statusColor = isDegraded ? '#f59e0b' : (isAvailable ? '#10b981' : '#ef4444');
+        const statusText = isDegraded ? '降级中' : (isAvailable ? '可用' : '不可用');
+        const accelerator = getAcceleratorByDomain(domain);
+        const platformInfo = accelerator?.platforms === 'all' ? '全平台' : (accelerator?.description || '');
         el.innerHTML = `
-            <div style="font-weight: 700; font-size: 13px;">⚡ Xget 加速已启用</div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="width: 8px; height: 8px; border-radius: 50%; background: ${statusColor}; flex-shrink: 0; ${isDegraded ? 'animation: pulse 1.5s infinite;' : ''}"></span>
+                <div style="line-height: 1.3;">
+                    <div style="font-weight: 700; font-size: 13px;">⚡ ${domain}</div>
+                    <div style="font-size: 10px; opacity: 0.85;">${type} · ${statusText}${platformInfo ? ' · ' + platformInfo : ''}</div>
+                </div>
+            </div>
         `;
     }
 
@@ -443,35 +465,119 @@
         }
     }
 
-    // 带重试的 URL 转换
-    async function convertWithRetry(originalUrl) {
-        const maxRetries = CONFIG.maxRetries;
-        let lastError = null;
+    // 根据 URL 和指定加速源生成加速 URL（不修改全局状态）
+    function convertWithAccelerator(originalUrl, acceleratorDomain, acceleratorType) {
+        try {
+            const url = new URL(originalUrl);
+            const platform = PLATFORM_CONFIG[url.hostname];
+            if (!platform) return null;
 
-        for (let i = 0; i <= maxRetries; i++) {
-            try {
-                const convertedUrl = convertToAcceleratorURL(originalUrl);
+            const accelerator = getAcceleratorByDomain(acceleratorDomain);
+            if (!isAcceleratorSupportPlatform(accelerator, url.hostname)) return null;
 
-                // 验证转换后的URL是否有效
-                if (convertedUrl && convertedUrl !== originalUrl) {
-                    debugLog(`URL 转换成功 (尝试 ${i + 1}/${maxRetries + 1})`);
-                    return convertedUrl;
-                }
+            if (acceleratorType === 'ghproxy') {
+                return `https://${acceleratorDomain}/${originalUrl}`;
+            } else {
+                const pathAndQuery = url.pathname + url.search + url.hash;
+                return `https://${acceleratorDomain}/${platform.prefix}${pathAndQuery}`;
+            }
+        } catch (e) {
+            console.error('URL 转换失败:', e);
+            return null;
+        }
+    }
 
-                throw new Error('转换结果无效');
-            } catch (e) {
-                lastError = e;
-                debugLog(`URL 转换重试 ${i + 1}/${maxRetries + 1}:`, e);
+    // 带故障切换的 URL 转换：尝试当前源 → 其他可用源 → 原始 URL
+    async function convertWithFailover(originalUrl) {
+        const currentDomain = getAcceleratorDomain();
+        const currentType = getAcceleratorType();
 
-                // 等待一小段时间再重试
-                if (i < maxRetries) {
-                    await new Promise(resolve => setTimeout(resolve, 500));
+        // 先尝试当前加速源
+        const primaryResult = convertWithAccelerator(originalUrl, currentDomain, currentType);
+        if (primaryResult) {
+            // 检查当前源是否可用（使用缓存）
+            if (!CONFIG.autoCheck || CONFIG.serverStatus.available) {
+                return { url: primaryResult, domain: currentDomain, fallback: false };
+            }
+        }
+
+        // 故障切换：尝试其他加速源
+        if (CONFIG.failoverEnabled) {
+            const allAccelerators = getAllAccelerators();
+            for (const acc of allAccelerators) {
+                if (acc.domain === currentDomain) continue;
+
+                const result = convertWithAccelerator(originalUrl, acc.domain, acc.type);
+                if (!result) continue;
+
+                // 快速检测该源是否可用（用缓存的服务器状态）
+                const accStatus = allServerStatus[acc.domain];
+                if (accStatus && !accStatus.available) continue;
+
+                const available = await checkAcceleratorAvailable(acc);
+                if (available) {
+                    debugLog('故障切换:', currentDomain, '→', acc.domain);
+                    return { url: result, domain: acc.domain, fallback: true };
                 }
             }
         }
 
-        console.error('URL 转换最终失败:', lastError);
-        return originalUrl;
+        // 回退到 xget 官方（如果当前不是 xget）
+        if (currentDomain !== 'xget.xi-xu.me') {
+            const xgetResult = convertWithAccelerator(originalUrl, 'xget.xi-xu.me', 'xget');
+            if (xgetResult) {
+                const available = await checkAcceleratorAvailable(
+                    PRESET_ACCELERATORS.find(a => a.domain === 'xget.xi-xu.me')
+                );
+                if (available) {
+                    return { url: xgetResult, domain: 'xget.xi-xu.me', fallback: true };
+                }
+            }
+        }
+
+        return null;
+    }
+
+    // 快速检测单个加速源可用性（带超时 + 缓存）
+    function checkAcceleratorAvailable(accelerator) {
+        // 快速降级：全局降级期间直接返回 false
+        if (CONFIG.degradedUntil > Date.now()) return Promise.resolve(false);
+
+        // 缓存命中：5分钟内检测过的直接返回
+        const cached = allServerStatus[accelerator.domain];
+        if (cached && (Date.now() - cached.lastCheck < 5 * 60 * 1000)) {
+            return Promise.resolve(cached.available);
+        }
+
+        const testUrl = `https://${accelerator.domain}${accelerator.testPath}`;
+        const startTime = Date.now();
+        return new Promise((resolve) => {
+            const timeout = setTimeout(() => {
+                allServerStatus[accelerator.domain] = { available: false, latency: -1, lastCheck: Date.now() };
+                resolve(false);
+            }, 2500);
+            GM_xmlhttpRequest({
+                method: 'HEAD',
+                url: testUrl,
+                timeout: 2500,
+                onload: function(response) {
+                    clearTimeout(timeout);
+                    const available = response.status >= 200 && response.status < 400;
+                    allServerStatus[accelerator.domain] = { available, latency: Date.now() - startTime, lastCheck: Date.now() };
+                    resolve(available);
+                },
+                onerror: function() {
+                    clearTimeout(timeout);
+                    allServerStatus[accelerator.domain] = { available: false, latency: -1, lastCheck: Date.now() };
+                    resolve(false);
+                },
+                ontimeout: function() {
+                    clearTimeout(timeout);
+                    allServerStatus[accelerator.domain] = { available: false, latency: -1, lastCheck: Date.now() };
+                    resolve(false);
+                }
+            });
+        });
     }
 
     // 检测加速服务器可用性 - 优化版
@@ -641,7 +747,6 @@
 
             // 使用 closest 更高效地查找链接元素
             const target = e.target.closest('a[href]');
-
             if (!target?.href) return;
 
             const href = target.href;
@@ -651,14 +756,10 @@
 
             debugLog('检测到下载链接:', href);
 
-            // 如果启用了自动检测，先检查服务器可用性
-            if (CONFIG.autoCheck) {
-                const available = await checkServerAvailability();
-                if (!available) {
-                    showNotification('⚠️ 加速服务暂不可用，使用原始链接下载', 'warning');
-                    updateStats(false);
-                    return; // 不拦截，使用原始链接
-                }
+            // 快速降级：所有加速源不可用期间，直接走原始链接
+            if (CONFIG.degradedUntil > Date.now()) {
+                debugLog('降级模式：跳过加速');
+                return; // 不拦截，使用原始链接
             }
 
             // 阻止默认行为和事件传播
@@ -668,15 +769,19 @@
                 e.stopImmediatePropagation();
             }
 
-            const acceleratedUrl = await convertWithRetry(href);
+            // 带故障切换的 URL 转换
+            const result = await convertWithFailover(href);
 
-            if (acceleratedUrl !== href) {
-                showNotification(`🚀 已启用 ${platform.name} 加速下载`, 'success', 2000);
+            if (result) {
+                if (result.fallback) {
+                    showNotification(`🔄 已切换至 ${result.domain} 加速下载`, 'info', 2500);
+                } else {
+                    showNotification(`🚀 已启用 ${platform.name} 加速下载`, 'success', 2000);
+                }
                 updateStats(true);
 
-                // 创建隐藏链接并触发
                 const link = document.createElement('a');
-                link.href = acceleratedUrl;
+                link.href = result.url;
                 link.download = target.download || '';
                 link.target = '_blank';
                 link.rel = 'noopener noreferrer';
@@ -684,7 +789,12 @@
                 link.click();
                 document.body.removeChild(link);
             } else {
-                showNotification('⚠️ URL 转换失败，使用原始链接', 'warning');
+                // 所有加速源都不可用，进入快速降级模式（2分钟）
+                CONFIG.degradedUntil = Date.now() + 2 * 60 * 1000;
+                GM_setValue('xget_degraded_until', CONFIG.degradedUntil);
+                updateServerStatus(false);
+
+                showNotification('⚠️ 所有加速源不可用，使用原始链接', 'warning');
                 updateStats(false);
                 window.open(href, '_blank', 'noopener,noreferrer');
             }
@@ -706,16 +816,18 @@
             position: fixed;
             bottom: 20px;
             right: 20px;
-            padding: 10px 15px;
+            padding: 10px 16px;
             background: rgba(16, 185, 129, 0.95);
             color: white;
-            border-radius: 8px;
+            border-radius: 10px;
             font-size: 12px;
             z-index: 9999;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.2);
             cursor: pointer;
             transition: all 0.3s;
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            min-width: 160px;
+            user-select: none;
         `;
 
         // 保存指示器引用
@@ -1207,6 +1319,22 @@
                     </div>
                 </div>
 
+                <!-- 故障切换 -->
+                <div style="background: #f8fafc; border-radius: 12px; padding: 16px; margin-bottom: 12px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <div>
+                            <div style="color: #1f2937; font-size: 14px; font-weight: 500;">故障自动切换</div>
+                            <div style="color: #64748b; font-size: 12px;">当前源不可用时自动尝试其他源</div>
+                        </div>
+                        <label style="position: relative; width: 50px; height: 28px;">
+                            <input type="checkbox" id="xget-failover-toggle" ${CONFIG.failoverEnabled ? 'checked' : ''} style="opacity: 0; width: 0; height: 0;">
+                            <span style="position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: ${CONFIG.failoverEnabled ? '#10b981' : '#cbd5e1'}; border-radius: 28px; transition: 0.3s;">
+                                <span style="position: absolute; height: 22px; width: 22px; left: ${CONFIG.failoverEnabled ? '25px' : '3px'}; bottom: 3px; background: white; border-radius: 50%; transition: 0.3s; box-shadow: 0 2px 4px rgba(0,0,0,0.2);"></span>
+                            </span>
+                        </label>
+                    </div>
+                </div>
+
                 <!-- 强力拦截 -->
                 <div style="background: #f8fafc; border-radius: 12px; padding: 16px; margin-bottom: 16px;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -1269,12 +1397,14 @@
             CONFIG.autoCheck = panel.querySelector('#xget-autocheck-toggle').checked;
             CONFIG.debug = panel.querySelector('#xget-debug-toggle').checked;
             CONFIG.strongIntercept = panel.querySelector('#xget-strong-toggle').checked;
+            CONFIG.failoverEnabled = panel.querySelector('#xget-failover-toggle').checked;
 
             GM_setValue('xget_max_retries', CONFIG.maxRetries);
             GM_setValue('xget_show_notification', CONFIG.showNotification);
             GM_setValue('xget_auto_check', CONFIG.autoCheck);
             GM_setValue('xget_debug', CONFIG.debug);
             GM_setValue('xget_strong_intercept', CONFIG.strongIntercept);
+            GM_setValue('xget_failover_enabled', CONFIG.failoverEnabled);
 
             showNotification('设置已保存', 'success');
             close();
@@ -1288,7 +1418,6 @@
         if (existing) existing.remove();
 
         const currentDomain = getAcceleratorDomain();
-        const allAccelerators = getAllAccelerators();
 
         // 创建遮罩层
         const overlay = document.createElement('div');
@@ -1438,20 +1567,34 @@
             btn.textContent = '⏳ 测试中...';
             
             const results = await testAllAccelerators();
-            
+
             const resultDiv = panel.querySelector('#xget-test-result');
             resultDiv.style.display = 'block';
-            
+
             const availableCount = results.filter(r => r.available).length;
+            const fastest = results.filter(r => r.available).sort((a, b) => a.latency - b.latency)[0];
+
+            let resultHTML = '';
             if (availableCount > 0) {
                 resultDiv.style.background = '#d1fae5';
                 resultDiv.style.color = '#065f46';
-                resultDiv.innerHTML = `✅ 测试完成: ${availableCount}/${results.length} 个加速源可用`;
+                resultHTML = `✅ ${availableCount}/${results.length} 个可用`;
+                if (fastest) {
+                    resultHTML += ` · 最快: <strong>${fastest.domain}</strong> (${fastest.latency}ms)`;
+                }
+                resultHTML += '<div style="margin-top: 8px; font-size: 11px;">';
+                results.forEach(r => {
+                    const icon = r.available ? '🟢' : '🔴';
+                    const lat = r.available ? r.latency + 'ms' : '超时';
+                    resultHTML += `${icon} ${r.domain}: ${lat}<br>`;
+                });
+                resultHTML += '</div>';
             } else {
                 resultDiv.style.background = '#fee2e2';
                 resultDiv.style.color = '#991b1b';
-                resultDiv.innerHTML = `❌ 测试完成: 所有加速源均不可用`;
+                resultHTML = `❌ 所有加速源均不可用`;
             }
+            resultDiv.innerHTML = resultHTML;
             
             btn.disabled = false;
             btn.textContent = '🔍 测试所有加速源';
@@ -1495,8 +1638,9 @@
                 </div>
             </div>
             <div style="display: flex; gap: 8px; align-items: center;">
-                <span class="xget-status-indicator" style="width: 8px; height: 8px; border-radius: 50%; background: #d1d5db;"></span>
-                ${isCustom ? '<button class="xget-delete-btn" style="background: none; border: none; cursor: pointer; color: #ef4444; font-size: 16px;">🗑️</button>' : ''}
+                <span class="xget-latency" style="font-size: 11px; font-weight: 600; min-width: 40px; text-align: right;"></span>
+                <span class="xget-status-indicator" style="width: 8px; height: 8px; border-radius: 50%; background: #d1d5db; flex-shrink: 0;"></span>
+                ${isCustom ? '<button class="xget-delete-btn" style="background: none; border: none; cursor: pointer; color: #ef4444; font-size: 16px; padding: 2px 4px;">✕</button>' : ''}
             </div>
         `;
 
@@ -1546,48 +1690,150 @@
         setTimeout(() => location.reload(), 800);
     }
 
-    // 显示添加自定义加速源对话框
-    function showAddCustomAcceleratorDialog() {
-        const name = prompt('请输入加速源名称:');
-        if (!name) return;
-        
-        const domain = prompt('请输入加速源域名 (不含 https://):');
-        if (!domain) return;
-        
-        const typeChoice = prompt('请选择加速源类型:\n1. xget (格式: /gh/path，通常支持多平台)\n2. ghproxy (格式: /https://github.com/path，通常仅支持 GitHub)\n\n输入 1 或 2:', '1');
-        if (!typeChoice) return;
-        
-        const type = typeChoice === '1' ? 'xget' : 'ghproxy';
-        const testPath = type === 'ghproxy' ? '/https://github.com/robots.txt' : '/gh/robots.txt';
-        
-        const platformChoice = prompt('请选择支持的平台:\n1. 全平台 (GitHub, GitLab, Hugging Face 等)\n2. 仅 GitHub\n\n输入 1 或 2:', type === 'xget' ? '1' : '2');
-        if (!platformChoice) return;
-        
-        const platforms = platformChoice === '1' ? 'all' : ['github.com', 'raw.githubusercontent.com', 'gist.github.com', 'codeload.github.com', 'objects.githubusercontent.com'];
-        const description = platformChoice === '1' ? '支持所有平台' : '仅支持 GitHub';
-        
-        const newAcc = {
-            domain: domain.trim().replace(/^https?:\/\//, '').replace(/\/$/, ''),
-            name: name.trim(),
-            type: type,
-            testPath: testPath,
-            platforms: platforms,
-            description: description
-        };
-        
-        // 检查是否已存在
-        if (getAllAccelerators().some(a => a.domain === newAcc.domain)) {
-            showNotification('该加速源已存在', 'error');
-            return;
-        }
-        
-        CONFIG.userAccelerators.push(newAcc);
-        GM_setValue('xget_user_accelerators', CONFIG.userAccelerators);
-        
-        showNotification(`已添加加速源: ${newAcc.name}`, 'success');
-        
-        // 刷新选择器
-        showAcceleratorSelector();
+    // 显示添加自定义加速源对话框（模态框版本）
+    function showAddCustomAcceleratorDialog(existingAcc = null) {
+        const isEdit = !!existingAcc;
+        const title = isEdit ? '✏️ 编辑自定义加速源' : '➕ 添加自定义加速源';
+        const acc = existingAcc || { domain: '', name: '', type: 'xget', platforms: 'all', testPath: '/gh/robots.txt', description: '支持所有平台' };
+
+        const content = `
+            <div style="display: flex; flex-direction: column; gap: 14px;">
+                <div>
+                    <label style="display: block; color: #374151; font-size: 13px; font-weight: 500; margin-bottom: 6px;">加速源名称</label>
+                    <input id="xget-cacc-name" type="text" value="${acc.name}" style="
+                        width: 100%; padding: 10px 12px; border: 2px solid #e5e7eb; border-radius: 8px;
+                        font-size: 13px; box-sizing: border-box; transition: border-color 0.2s;
+                    " placeholder="例如: 我的自建节点">
+                </div>
+                <div>
+                    <label style="display: block; color: #374151; font-size: 13px; font-weight: 500; margin-bottom: 6px;">域名 (不含 https://)</label>
+                    <input id="xget-cacc-domain" type="text" value="${acc.domain}" style="
+                        width: 100%; padding: 10px 12px; border: 2px solid #e5e7eb; border-radius: 8px;
+                        font-size: 13px; box-sizing: border-box; transition: border-color 0.2s;
+                    " placeholder="例如: gh.example.com">
+                </div>
+                <div>
+                    <label style="display: block; color: #374151; font-size: 13px; font-weight: 500; margin-bottom: 6px;">加速源类型</label>
+                    <div style="display: flex; gap: 10px;">
+                        <label style="flex: 1; padding: 10px; border: 2px solid ${acc.type === 'xget' ? '#10b981' : '#e5e7eb'}; border-radius: 8px; cursor: pointer; text-align: center; transition: 0.2s;">
+                            <input type="radio" name="xget-cacc-type" value="xget" ${acc.type === 'xget' ? 'checked' : ''} style="display: none;">
+                            <div style="font-weight: 600; font-size: 14px; color: #1f2937;">xget</div>
+                            <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">全平台兼容</div>
+                        </label>
+                        <label style="flex: 1; padding: 10px; border: 2px solid ${acc.type === 'ghproxy' ? '#10b981' : '#e5e7eb'}; border-radius: 8px; cursor: pointer; text-align: center; transition: 0.2s;">
+                            <input type="radio" name="xget-cacc-type" value="ghproxy" ${acc.type === 'ghproxy' ? 'checked' : ''} style="display: none;">
+                            <div style="font-weight: 600; font-size: 14px; color: #1f2937;">ghproxy</div>
+                            <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">仅 GitHub</div>
+                        </label>
+                    </div>
+                </div>
+                <div>
+                    <label style="display: block; color: #374151; font-size: 13px; font-weight: 500; margin-bottom: 6px;">支持平台</label>
+                    <div style="display: flex; gap: 10px;">
+                        <label style="flex: 1; padding: 10px; border: 2px solid ${acc.platforms === 'all' ? '#10b981' : '#e5e7eb'}; border-radius: 8px; cursor: pointer; text-align: center; transition: 0.2s;">
+                            <input type="radio" name="xget-cacc-platforms" value="all" ${acc.platforms === 'all' ? 'checked' : ''} style="display: none;">
+                            <div style="font-weight: 600; font-size: 14px; color: #1f2937;">🌐 全平台</div>
+                            <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">GitHub / GitLab / HF 等</div>
+                        </label>
+                        <label style="flex: 1; padding: 10px; border: 2px solid ${acc.platforms !== 'all' ? '#10b981' : '#e5e7eb'}; border-radius: 8px; cursor: pointer; text-align: center; transition: 0.2s;">
+                            <input type="radio" name="xget-cacc-platforms" value="github" ${acc.platforms !== 'all' ? 'checked' : ''} style="display: none;">
+                            <div style="font-weight: 600; font-size: 14px; color: #1f2937;">🔷 仅 GitHub</div>
+                            <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">GitHub 及其子域名</div>
+                        </label>
+                    </div>
+                </div>
+                <div id="xget-cacc-error" style="display: none; padding: 10px; background: #fee2e2; color: #991b1b; border-radius: 8px; font-size: 12px;"></div>
+                <button id="xget-cacc-save-btn" style="
+                    width: 100%; padding: 13px;
+                    background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+                    color: white; border: none; border-radius: 10px;
+                    cursor: pointer; font-size: 14px; font-weight: 600;
+                ">${isEdit ? '💾 保存修改' : '✅ 添加加速源'}</button>
+            </div>
+        `;
+
+        const { panel, close } = createModal('xget-cacc-panel', title, content, { maxWidth: '480px' });
+
+        // 类型选择样式切换
+        const typeRadios = panel.querySelectorAll('input[name="xget-cacc-type"]');
+        typeRadios.forEach(radio => {
+            radio.addEventListener('change', () => {
+                panel.querySelectorAll('input[name="xget-cacc-type"]').forEach(r => {
+                    r.parentElement.style.borderColor = r.checked ? '#10b981' : '#e5e7eb';
+                });
+            });
+            // 初始手动触发一次
+            radio.parentElement.addEventListener('click', () => { radio.checked = true; radio.dispatchEvent(new Event('change')); });
+        });
+
+        // 平台选择样式切换
+        const platformRadios = panel.querySelectorAll('input[name="xget-cacc-platforms"]');
+        platformRadios.forEach(radio => {
+            radio.addEventListener('change', () => {
+                panel.querySelectorAll('input[name="xget-cacc-platforms"]').forEach(r => {
+                    r.parentElement.style.borderColor = r.checked ? '#10b981' : '#e5e7eb';
+                });
+            });
+            radio.parentElement.addEventListener('click', () => { radio.checked = true; radio.dispatchEvent(new Event('change')); });
+        });
+
+        // 输入框焦点样式
+        panel.querySelectorAll('input[type="text"]').forEach(input => {
+            input.addEventListener('focus', () => input.style.borderColor = '#10b981');
+            input.addEventListener('blur', () => input.style.borderColor = '#e5e7eb');
+        });
+
+        // 保存按钮
+        panel.querySelector('#xget-cacc-save-btn').addEventListener('click', () => {
+            const errorEl = panel.querySelector('#xget-cacc-error');
+            const nameVal = panel.querySelector('#xget-cacc-name').value.trim();
+            const domainVal = panel.querySelector('#xget-cacc-domain').value.trim()
+                .replace(/^https?:\/\//, '').replace(/\/$/, '');
+            const typeVal = panel.querySelector('input[name="xget-cacc-type"]:checked').value;
+            const platformsVal = panel.querySelector('input[name="xget-cacc-platforms"]:checked').value;
+
+            // 验证
+            if (!nameVal) { errorEl.textContent = '请输入加速源名称'; errorEl.style.display = 'block'; return; }
+            if (!domainVal) { errorEl.textContent = '请输入域名'; errorEl.style.display = 'block'; return; }
+            if (!/^[a-zA-Z0-9][-a-zA-Z0-9.]*\.[a-zA-Z]{2,}$/.test(domainVal)) {
+                errorEl.textContent = '域名格式不正确，例如: gh.example.com'; errorEl.style.display = 'block'; return;
+            }
+
+            const testPath = typeVal === 'ghproxy' ? '/https://github.com/robots.txt' : '/gh/robots.txt';
+            const platforms = platformsVal === 'all'
+                ? 'all'
+                : ['github.com', 'raw.githubusercontent.com', 'gist.github.com', 'codeload.github.com', 'objects.githubusercontent.com'];
+            const description = platformsVal === 'all' ? '支持所有平台' : '仅支持 GitHub';
+
+            const newAcc = { domain: domainVal, name: nameVal, type: typeVal, testPath, platforms, description };
+
+            // 重复检查（编辑模式下允许同名域名）
+            if (!isEdit && getAllAccelerators().some(a => a.domain === newAcc.domain)) {
+                errorEl.textContent = `加速源 "${newAcc.domain}" 已存在`; errorEl.style.display = 'block'; return;
+            }
+
+            if (isEdit) {
+                // 编辑模式：更新现有加速源
+                const idx = CONFIG.userAccelerators.findIndex(a => a.domain === existingAcc.domain);
+                if (idx >= 0) {
+                    CONFIG.userAccelerators[idx] = newAcc;
+                }
+            } else {
+                CONFIG.userAccelerators.push(newAcc);
+            }
+
+            GM_setValue('xget_user_accelerators', CONFIG.userAccelerators);
+            showNotification(isEdit ? `已更新: ${newAcc.name}` : `已添加: ${newAcc.name}`, 'success');
+            close();
+            setTimeout(() => showAcceleratorSelector(), 300);
+        });
+
+        // 回车保存
+        panel.querySelectorAll('input').forEach(input => {
+            input.addEventListener('keypress', (e) => {
+                if (e.key === 'Enter') panel.querySelector('#xget-cacc-save-btn').click();
+            });
+        });
     }
 
     // 删除自定义加速源
@@ -1607,53 +1853,68 @@
         showAcceleratorSelector();
     }
 
-    // 测试所有加速源
+    // 测试所有加速源（含延迟测量）
     async function testAllAccelerators() {
-        const allAccelerators = getAllAccelerators();
+        const allAcc = getAllAccelerators();
         const results = [];
-        
-        for (const acc of allAccelerators) {
+
+        for (const acc of allAcc) {
             const testUrl = `https://${acc.domain}${acc.testPath}`;
-            const available = await testSingleAccelerator(testUrl);
-            results.push({ domain: acc.domain, available });
+            const { available, latency } = await testSingleAccelerator(testUrl);
+            allServerStatus[acc.domain] = { available, latency, lastCheck: Date.now() };
+            results.push({ domain: acc.domain, available, latency });
         }
-        
+
         return results;
     }
 
-    // 测试单个加速源
+    // 测试单个加速源（返回可用性 + 延迟）
     function testSingleAccelerator(testUrl) {
         return new Promise((resolve) => {
-            const timeout = setTimeout(() => resolve(false), 5000);
-            
+            const startTime = Date.now();
+            const timeout = setTimeout(() => resolve({ available: false, latency: -1 }), 5000);
+
             GM_xmlhttpRequest({
                 method: 'HEAD',
                 url: testUrl,
                 timeout: 5000,
                 onload: function(response) {
                     clearTimeout(timeout);
-                    resolve(response.status >= 200 && response.status < 400);
+                    const latency = Date.now() - startTime;
+                    const available = response.status >= 200 && response.status < 400;
+                    resolve({ available, latency });
                 },
                 onerror: function() {
                     clearTimeout(timeout);
-                    resolve(false);
+                    resolve({ available: false, latency: -1 });
                 },
                 ontimeout: function() {
                     clearTimeout(timeout);
-                    resolve(false);
+                    resolve({ available: false, latency: -1 });
                 }
             });
         });
     }
 
-    // 更新加速源列表状态指示
+    // 更新加速源列表状态指示（含延迟显示）
     function updateAcceleratorListStatus(results) {
         results.forEach(result => {
             const item = document.querySelector(`[data-domain="${result.domain}"]`);
             if (item) {
                 const indicator = item.querySelector('.xget-status-indicator');
+                const latencyEl = item.querySelector('.xget-latency');
                 if (indicator) {
                     indicator.style.background = result.available ? '#10b981' : '#ef4444';
+                }
+                if (latencyEl) {
+                    if (result.available && result.latency > 0) {
+                        const color = result.latency < 500 ? '#10b981' : (result.latency < 1500 ? '#f59e0b' : '#ef4444');
+                        latencyEl.textContent = result.latency + 'ms';
+                        latencyEl.style.color = color;
+                    } else {
+                        latencyEl.textContent = '超时';
+                        latencyEl.style.color = '#ef4444';
+                    }
                 }
             }
         });
@@ -1669,7 +1930,7 @@
         
         console.log('%c⚡ Xget 加速器增强优化版', styles[0]);
         console.log('%c🎨 UP：毕加索自画像', styles[1]);
-        console.log('%c✨ 感谢使用本增强版脚本 | v3.3', styles[2]);
+        console.log('%c✨ 感谢使用本增强版脚本 | v3.4', styles[2]);
     }
 
     // 彩蛋：特殊组合键显示作者信息
@@ -1712,7 +1973,7 @@
         modal.innerHTML = `
             <div style="font-size: 48px; margin-bottom: 15px;">🎨</div>
             <div style="font-size: 24px; font-weight: 700; margin-bottom: 10px;">Xget 加速器增强优化版</div>
-            <div style="font-size: 14px; opacity: 0.9; margin-bottom: 20px;">Enhanced & Optimized Edition v3.3</div>
+            <div style="font-size: 14px; opacity: 0.9; margin-bottom: 20px;">Enhanced & Optimized Edition v3.4</div>
             <div style="border-top: 1px solid rgba(255,255,255,0.3); padding-top: 20px;">
                 <div style="font-size: 16px; margin-bottom: 8px;">✨ UP 主</div>
                 <div style="font-size: 20px; font-weight: 600; margin-bottom: 15px;">毕加索自画像</div>
@@ -1763,7 +2024,8 @@
         debugLog('Xget 加速器增强优化版初始化开始');
         debugLog('配置:', CONFIG);
         
-        console.log('🎨 Xget 加速器增强优化版已加载 - UP：毕加索自画像 | v3.2');
+        console.log('🎨 Xget 加速器增强优化版已加载 - UP：毕加索自画像 | v3.4');
+        refreshExcludeMatchers();
         setupMenuCommands();
 
         if (CONFIG.enabled) {
